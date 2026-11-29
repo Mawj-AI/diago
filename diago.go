@@ -65,6 +65,9 @@ type Transport struct {
 
 	ExternalHost string // SIP signaling and media external addr
 	ExternalPort int
+	// ExternalTransport sets transport param in Contact uri for external addr.
+	// Use it when behind NAT (same as Transport) or TLS termination (tls).
+	ExternalTransport string
 
 	// MediaExternalIP changes SDP IP, by default it tries to use external host if it is IP defined
 	MediaExternalIP net.IP
@@ -748,8 +751,11 @@ func (dg *Diago) contactHDRFromTransport(tran *Transport, contact *sip.ContactHe
 	// Transport should be reflected in contact.
 	// Set this only if we are using same as bind host, as external network could be different
 	// Example TLS termination. External is TLS and this is TCP
+	// ExternalTransport can be used to set this explicitly
 	if local || tran.ExternalHost == tran.BindHost {
 		contact.Address.UriParams.Add("transport", tran.Transport)
+	} else if tran.ExternalTransport != "" {
+		contact.Address.UriParams.Add("transport", tran.ExternalTransport)
 	}
 }
 

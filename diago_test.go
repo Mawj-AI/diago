@@ -103,9 +103,10 @@ func TestDiagoTransportConfs(t *testing.T) {
 	type testCase = struct {
 		tran Transport
 		// recipient is the host the INVITE goes to; localhost when empty.
-		recipient               string
-		expectedContactHostPort string
-		expectedMediaHost       string
+		recipient                string
+		expectedContactHostPort  string
+		expectedContactTransport string
+		expectedMediaHost        string
 	}
 
 	doTest := func(tc testCase) {
@@ -134,6 +135,7 @@ func TestDiagoTransportConfs(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, tc.expectedContactHostPort, req.Contact().Address.HostPort())
+		assert.Equal(t, tc.expectedContactTransport, req.Contact().Address.UriParams.GetOr("transport", ""))
 		assert.Equal(t, tc.expectedMediaHost, connInfo.IP.String())
 	}
 
@@ -147,6 +149,23 @@ func TestDiagoTransportConfs(t *testing.T) {
 			},
 			expectedContactHostPort: "1.2.3.4:15060",
 			expectedMediaHost:       "1.2.3.4",
+		}
+
+		doTest(tc)
+	})
+
+	t.Run("ExternalTransport", func(t *testing.T) {
+		tc := testCase{
+			tran: Transport{
+				Transport:         "udp",
+				BindHost:          "127.0.0.111",
+				BindPort:          15060,
+				ExternalHost:      "1.2.3.4",
+				ExternalTransport: "tcp",
+			},
+			expectedContactHostPort:  "1.2.3.4:15060",
+			expectedContactTransport: "tcp",
+			expectedMediaHost:        "1.2.3.4",
 		}
 
 		doTest(tc)
@@ -194,10 +213,11 @@ func TestDiagoTransportConfs(t *testing.T) {
 
 	t.Run("LocalNetworksLocalPeer", func(t *testing.T) {
 		tc := testCase{
-			tran:                    localNetworks,
-			recipient:               "10.1.2.3",
-			expectedContactHostPort: "127.0.0.111:15060",
-			expectedMediaHost:       "127.0.0.111",
+			tran:                     localNetworks,
+			recipient:                "10.1.2.3",
+			expectedContactHostPort:  "127.0.0.111:15060",
+			expectedContactTransport: "udp",
+			expectedMediaHost:        "127.0.0.111",
 		}
 
 		doTest(tc)
