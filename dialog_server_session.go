@@ -259,8 +259,19 @@ func (d *DialogServerSession) answerSession(med *DialogMedia, rtpSess *media.RTP
 
 // AnswerLate does answer with Late offer.
 func (d *DialogServerSession) AnswerLate() (*DialogMedia, error) {
+	return d.AnswerLateOptions(AnswerOptions{})
+}
+
+// AnswerLateOptions answers INVITE without SDP. Offer is sent in 200 and answer is read from ACK.
+func (d *DialogServerSession) AnswerLateOptions(opt AnswerOptions) (*DialogMedia, error) {
+	d.dialogCallbacks.mu.Lock()
+	d.onReferDialog = opt.OnRefer
+	d.dialogCallbacks.mu.Unlock()
+
 	m := &DialogMedia{}
-	if err := m.initMediaSessionFromConf(d.mediaConf); err != nil {
+	conf := d.mediaConf
+	conf.update(opt.Codecs, opt.RTPNAT)
+	if err := m.initMediaSessionFromConf(conf); err != nil {
 		return nil, err
 	}
 	sess := m.mediaSession
@@ -277,8 +288,16 @@ func (d *DialogServerSession) AnswerLate() (*DialogMedia, error) {
 	if err := d.RespondSDP(localSDP); err != nil {
 		return nil, err
 	}
-	// Must be called after media and reader writer is setup
-	return m, rtpSess.MonitorBackground()
+
+	// ReadAck applied answer on forked session and started its monitor.
+	m.mu.Lock()
+	negotiated := m.mediaSession != sess
+	m.onMediaUpdate = opt.OnMediaUpdate
+	m.mu.Unlock()
+	if !negotiated {
+		return nil, errors.Join(fmt.Errorf("no sdp present in ACK"), d.Hangup(d.Context()))
+	}
+	return m, nil
 }
 
 func (d *DialogServerSession) ReadAck(req *sip.Request, tx sip.ServerTransaction) error {
@@ -296,8 +315,10 @@ func (d *DialogServerSession) ReadAck(req *sip.Request, tx sip.ServerTransaction
 		}
 	}
 	if err != nil {
-		e := d.Hangup(d.Context())
-		return errors.Join(err, e)
+		// Dialog is confirmed with ACK, so it must be terminated with BYE
+		e1 := d.DialogServerSession.ReadAck(req, tx)
+		e2 := d.Hangup(d.Context())
+		return errors.Join(err, e1, e2)
 	}
 
 	return d.DialogServerSession.ReadAck(req, tx)

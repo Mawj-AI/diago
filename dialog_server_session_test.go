@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/emiago/diago/media"
+	"github.com/emiago/diago/media/sdp"
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
+	"github.com/pion/rtp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -583,4 +585,129 @@ func TestIntegrationDialogServerPlayback(t *testing.T) {
 
 	// Timestamp should be offset more than previous diff by Sleep
 	assert.Greater(t, diffTS2, diffTS+5*media.CodecAudioUlaw.SampleTimestamp())
+}
+
+func TestIntegrationDialogServerAnswerLate(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ua, _ := sipgo.NewUA()
+	defer ua.Close()
+
+	dg := NewDiago(ua, WithTransport(Transport{Transport: "udp", BindHost: "127.0.0.1", BindPort: 15078}))
+
+	type answered struct {
+		med *DialogMedia
+		err error
+	}
+	results := make(chan answered, 1)
+	err := dg.ServeBackground(ctx, func(d *DialogServerSession) {
+		med, err := d.AnswerLateOptions(AnswerOptions{Codecs: []media.Codec{media.CodecAudioAlaw, media.CodecAudioUlaw}})
+		results <- answered{med, err}
+		<-d.Context().Done()
+	})
+	require.NoError(t, err)
+
+	// Caller sends INVITE without SDP and answers offer from 200 in ACK
+	invite := func(t *testing.T, ackSDP func(offer []byte) []byte) *sipgo.DialogClientSession {
+		cua, _ := sipgo.NewUA()
+		t.Cleanup(func() { cua.Close() })
+		client, err := sipgo.NewClient(cua, sipgo.WithClientHostname("127.0.0.1"))
+		require.NoError(t, err)
+
+		contact := sip.ContactHeader{Address: sip.Uri{User: "caller", Host: "127.0.0.1", Port: 15079}}
+		dialogUA := sipgo.DialogUA{Client: client, ContactHDR: contact}
+
+		dialog, err := dialogUA.Invite(ctx, sip.Uri{User: "late", Host: "127.0.0.1", Port: 15078}, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { dialog.Close() })
+
+		// Server must be able to terminate dialog with BYE
+		srv, err := sipgo.NewServer(cua)
+		require.NoError(t, err)
+		srv.OnBye(func(req *sip.Request, tx sip.ServerTransaction) {
+			dialog.ReadBye(req, tx)
+		})
+		srvReady := make(chan struct{})
+		srvCtx, srvCancel := context.WithCancel(context.WithValue(ctx, sipgo.ListenReadyCtxKey, sipgo.ListenReadyCtxValue(srvReady)))
+		t.Cleanup(srvCancel)
+		go srv.ListenAndServe(srvCtx, "udp", "127.0.0.1:15079")
+		<-srvReady
+
+		require.NoError(t, dialog.WaitAnswer(ctx, sipgo.AnswerOptions{}))
+
+		offer := dialog.InviteResponse.Body()
+		require.NotEmpty(t, offer)
+
+		ack := sip.NewRequest(sip.ACK, dialog.InviteResponse.Contact().Address)
+		if body := ackSDP(offer); body != nil {
+			ack.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+			ack.SetBody(body)
+		}
+		require.NoError(t, dialog.WriteAck(ctx, ack))
+		return dialog
+	}
+
+	newSession := func(t *testing.T, codec media.Codec) *media.MediaSession {
+		sess := &media.MediaSession{
+			Codecs: []media.Codec{codec},
+			Laddr:  net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
+			Mode:   sdp.ModeSendrecv,
+		}
+		require.NoError(t, sess.Init())
+		t.Cleanup(func() { sess.Close() })
+		return sess
+	}
+
+	requireTerminated := func(t *testing.T, dialog *sipgo.DialogClientSession) {
+		select {
+		case <-dialog.Context().Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("dialog not terminated")
+		}
+	}
+
+	t.Run("AnswerInAck", func(t *testing.T) {
+		sess := newSession(t, media.CodecAudioUlaw)
+		invite(t, func(offer []byte) []byte {
+			require.NoError(t, sess.RemoteSDP(offer, false))
+			return sess.LocalSDP(true)
+		})
+
+		res := <-results
+		require.NoError(t, res.err)
+		defer res.med.Close()
+
+		msess := res.med.MediaSession()
+		assert.Equal(t, sess.Laddr.Port, msess.Raddr.Port)
+		assert.Equal(t, media.CodecAudioUlaw.Name, media.CodecAudioFromSession(msess).Name)
+
+		// Media must flow after negotiation
+		w, err := res.med.AudioWriter()
+		require.NoError(t, err)
+		_, err = w.Write(make([]byte, 160))
+		require.NoError(t, err)
+
+		pkt := rtp.Packet{}
+		_, err = sess.ReadRTP(make([]byte, media.RTPBufSize), &pkt)
+		require.NoError(t, err)
+		assert.Equal(t, media.CodecAudioUlaw.PayloadType, pkt.PayloadType)
+	})
+
+	t.Run("NoCommonCodecInAck", func(t *testing.T) {
+		sess := newSession(t, media.CodecAudioOpus)
+		dialog := invite(t, func(offer []byte) []byte { return sess.LocalSDP(false) })
+
+		res := <-results
+		require.Error(t, res.err)
+		requireTerminated(t, dialog)
+	})
+
+	t.Run("NoAnswerInAck", func(t *testing.T) {
+		dialog := invite(t, func(offer []byte) []byte { return nil })
+
+		res := <-results
+		require.Error(t, res.err)
+		requireTerminated(t, dialog)
+	})
 }
