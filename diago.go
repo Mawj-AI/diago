@@ -75,6 +75,7 @@ type Transport struct {
 	// In case TLS protocol
 	TLSConf *tls.Config
 	// Avoiding SIPS in contact uri https://datatracker.ietf.org/doc/html/rfc5630#section-3.3
+	// Without it a call has a sips Contact only when the INVITE requires one
 	TLSURINoSIPS bool
 
 	RewriteContact bool
@@ -272,6 +273,10 @@ func NewDiago(ua *sipgo.UserAgent, opts ...DiagoOption) *Diago {
 			RewriteContact: tran.RewriteContact,
 		}
 		dg.contactHDRFromTransport(tran, &dialogUA.ContactHDR)
+
+		if !contactMustBeSIPS(req) {
+			contactWithoutSIPS(&dialogUA.ContactHDR, tran)
+		}
 
 		dialog, err := dialogUA.ReadInvite(req, tx)
 		if err != nil {
@@ -665,6 +670,11 @@ func (dg *Diago) newSipDialog(recipient sip.Uri, tran *Transport, opts NewDialog
 	}
 	dg.contactHDRFromTransport(tran, &dialogUA.ContactHDR)
 
+	// RFC 5630 5.1.1.2: a sip Request-URI needs a sip Contact, over TLS too.
+	if !recipient.IsEncrypted() {
+		contactWithoutSIPS(&dialogUA.ContactHDR, tran)
+	}
+
 	inviteReq := sip.NewRequest(sip.INVITE, recipient)
 	inviteReq.SetTransport(sip.NetworkToUpper(transport))
 
@@ -899,6 +909,37 @@ func (dg *Diago) createClient(tran Transport) (client *sipgo.Client) {
 		cli, _ = sipgo.NewClient(ua) // Make some defaut
 	}
 	return cli
+}
+
+// contactMustBeSIPS reports whether the answer to an INVITE needs a sips
+// Contact (RFC 3261 12.1.1).
+func contactMustBeSIPS(invite *sip.Request) bool {
+	if invite.Recipient.IsEncrypted() {
+		return true
+	}
+
+	if route := invite.RecordRoute(); route != nil {
+		return route.Address.IsEncrypted()
+	}
+
+	contact := invite.Contact()
+
+	return contact != nil && contact.Address.IsEncrypted()
+}
+
+// contactWithoutSIPS makes a sips Contact a sip one over the same transport.
+func contactWithoutSIPS(contact *sip.ContactHeader, tran *Transport) {
+	if !contact.Address.IsEncrypted() {
+		return
+	}
+
+	contact.Address.Scheme = "sip"
+
+	// A sip URI without a transport means UDP. RFC 5630 rules out
+	// transport=tls, but nothing else tells the peer to come back over TLS.
+	if !contact.Address.UriParams.Has("transport") {
+		contact.Address.UriParams.Add("transport", tran.Transport)
+	}
 }
 
 func (dg *Diago) DialogCacheServer() DialogCache[*DialogServerSession] {
