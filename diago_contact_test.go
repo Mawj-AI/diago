@@ -67,7 +67,7 @@ func TestDiagoContactSchemeOutbound(t *testing.T) {
 
 			dialog, err := dg.NewDialog(sip.Uri{Scheme: tt.recipientScheme, User: "alice", Host: "localhost"}, NewDialogOptions{Transport: tt.tran.Transport})
 			require.NoError(t, err)
-			defer dialog.Close()
+			t.Cleanup(func() { assert.NoError(t, dialog.Close()) })
 
 			dialog.UA.ContactHDR.Address.User = "caller"
 			_, err = dialog.Invite(context.Background(), InviteClientOptions{})
